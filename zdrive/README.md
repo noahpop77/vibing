@@ -9,6 +9,7 @@ Designed to blend naturally into your terminal emulator (Ghostty, Alacritty, Kit
 ```
 zdrive/
 ├── Makefile
+├── install.sh        # Rebuilds and installs binary + bash completion
 ├── README.md
 ├── notes/            # Categorized Markdown notes (`zdrive -d notes`)
 └── src/
