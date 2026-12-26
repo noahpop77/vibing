@@ -104,40 +104,14 @@ static void set_status(zd_app_t *app, const char *msg) {
     app->status_ticks = 20; /* ~2 seconds at 100ms poll */
 }
 
-static void reload_notes(zd_app_t *app) {
-    char prev_path[1024] = {0};
-    if (app->filtered_count > 0 && app->selected < app->filtered_count) {
-        snprintf(prev_path, sizeof(prev_path), "%s",
-                 app->notes.items[app->filtered[app->selected]].rel_path);
-    }
-
-    char err[256];
-    if (!zd_notes_load(&app->notes, &app->cfg, err, sizeof(err))) {
-        set_status(app, "Reload failed: note directory missing");
-        return;
-    }
-    zd_app_filter(app);
-
-    /* Restore previously selected note if still present */
-    if (prev_path[0]) {
-        for (size_t i = 0; i < app->filtered_count; i++) {
-            if (strcmp(app->notes.items[app->filtered[i]].rel_path, prev_path) == 0) {
-                app->selected = i;
-                break;
-            }
-        }
-    }
-    char msg[64];
-    snprintf(msg, sizeof(msg), "Reloaded %zu notes", app->notes.count);
-    set_status(app, msg);
-}
-
 static void reload_notes_select(zd_app_t *app, const char *select_rel_path) {
     char err[256];
     if (!zd_notes_load(&app->notes, &app->cfg, err, sizeof(err))) {
         set_status(app, "Reload failed: note directory missing");
         return;
     }
+    app->reload_gen++;
+    zd_app_filter_reset(app);
     zd_app_filter(app);
 
     if (select_rel_path && select_rel_path[0]) {
@@ -148,6 +122,18 @@ static void reload_notes_select(zd_app_t *app, const char *select_rel_path) {
             }
         }
     }
+}
+
+static void reload_notes(zd_app_t *app) {
+    char prev_path[1024] = {0};
+    if (app->filtered_count > 0 && app->selected < app->filtered_count) {
+        snprintf(prev_path, sizeof(prev_path), "%s",
+                 app->notes.items[app->filtered[app->selected]].rel_path);
+    }
+    reload_notes_select(app, prev_path);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Reloaded %zu notes", app->notes.count);
+    set_status(app, msg);
 }
 
 static bool launch_editor(zd_app_t *app, const char *file_path) {
@@ -348,6 +334,16 @@ static void handle_delete_confirm_event(zd_app_t *app, zd_event_t ev) {
         app->delete_input[0] = '\0';
         app->delete_len = 0;
 
+        /* Verify parent directory stays inside note_dir before unlinking. */
+        char parent_copy[1400];
+        snprintf(parent_copy, sizeof(parent_copy), "%s", path_copy);
+        char *slash = strrchr(parent_copy, '/');
+        if (slash && slash > parent_copy) *slash = '\0';
+        if (!zd_path_within_dir(app->cfg.note_dir, parent_copy)) {
+            set_status(app, "Refused to delete path outside note-location");
+            return;
+        }
+
         if (unlink(path_copy) != 0) {
             set_status(app, "Failed to delete file");
             return;
@@ -356,6 +352,8 @@ static void handle_delete_confirm_event(zd_app_t *app, zd_event_t ev) {
         size_t prev_sel = app->selected;
         char err[256];
         (void)zd_notes_load(&app->notes, &app->cfg, err, sizeof(err));
+        app->reload_gen++;
+        zd_app_filter_reset(app);
         zd_app_filter(app);
         if (app->filtered_count == 0) {
             app->selected = 0;
@@ -652,7 +650,9 @@ int main(int argc, char **argv) {
     zd_tui_render(&app);
 
     while (app.running) {
-        zd_event_t ev = zd_tui_poll_event(100);
+        /* Sleep indefinitely (0 wakeups/sec) while idle; only poll at 100ms for toast expiry. */
+        int poll_ms = (app.status_ticks > 0) ? 100 : -1;
+        zd_event_t ev = zd_tui_poll_event(poll_ms);
         bool dirty = false;
 
         if (ev.kind == EV_NONE) {

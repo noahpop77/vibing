@@ -29,9 +29,13 @@ static void fb_free(fbuf_t *b) { free(b->data); b->data = NULL; b->len = b->cap 
 
 static void fb_append(fbuf_t *b, const void *src, size_t n) {
     if (n == 0) return;
-    if (b->len + n + 1u > b->cap) {
+    if (n > SIZE_MAX - b->len - 1u) return;
+    size_t need = b->len + n + 1u;
+    if (need > b->cap) {
         size_t nc = b->cap ? b->cap : 4096u;
-        while (nc < b->len + n + 1u) nc *= 2u;
+        while (nc < need) {
+            nc = (nc > SIZE_MAX / 2u) ? need : (nc * 2u);
+        }
         char *p = realloc(b->data, nc);
         if (!p) return;
         b->data = p;
@@ -75,7 +79,41 @@ static void write_all_stdout(const char *data, size_t len) {
     }
 }
 
-/* ---- UTF-8 Helpers ---- */
+/* ---- UTF-8 & Control-Character Sanitization Helpers ---- */
+
+/* Validate next UTF-8 sequence at s[0..rem).
+ * Returns byte length (>0) and sets *printable=true if safe to emit to terminal
+ * (blocks C0 < 0x20, DEL 0x7F, invalid UTF-8, and C1 U+0080..U+009F). */
+static size_t utf8_inspect(const char *s, size_t rem, bool *printable) {
+    *printable = false;
+    if (rem == 0) return 0;
+    unsigned char b0 = (unsigned char)s[0];
+    if (b0 < 0x80u) {
+        *printable = (b0 >= 0x20u && b0 != 0x7fu);
+        return 1;
+    }
+    if ((b0 & 0xe0u) == 0xc0u) {
+        if (rem < 2 || (((unsigned char)s[1] & 0xc0u) != 0x80u) || b0 < 0xc2u) return 1;
+        /* Block UTF-8 encoded C1 controls U+0080..U+009F (0xC2 0x80..0x9F). */
+        if (b0 == 0xc2u && (unsigned char)s[1] < 0xa0u) return 2;
+        *printable = true;
+        return 2;
+    }
+    if ((b0 & 0xf0u) == 0xe0u) {
+        if (rem < 3 || (((unsigned char)s[1] & 0xc0u) != 0x80u) ||
+            (((unsigned char)s[2] & 0xc0u) != 0x80u)) return 1;
+        *printable = true;
+        return 3;
+    }
+    if ((b0 & 0xf8u) == 0xf0u && b0 <= 0xf4u) {
+        if (rem < 4 || (((unsigned char)s[1] & 0xc0u) != 0x80u) ||
+            (((unsigned char)s[2] & 0xc0u) != 0x80u) ||
+            (((unsigned char)s[3] & 0xc0u) != 0x80u)) return 1;
+        *printable = true;
+        return 4;
+    }
+    return 1;
+}
 
 static size_t utf8_char_len(unsigned char c) {
     if ((c & 0x80u) == 0) return 1;
@@ -85,26 +123,34 @@ static size_t utf8_char_len(unsigned char c) {
     return 1;
 }
 
+/* Emit sanitized UTF-8 text (strips C0, DEL, C1 controls, and invalid bytes). */
+static void fb_append_sanitized(fbuf_t *b, const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && s[i]) {
+        if (s[i] == '\t') { fb_puts(b, "  "); i++; continue; }
+        bool ok = false;
+        size_t cl = utf8_inspect(s + i, n - i, &ok);
+        if (ok) fb_append(b, s + i, cl);
+        i += cl;
+    }
+}
+
 /* Count printable UTF-8 codepoints in [s, s+n) (tabs count as 2 spaces). */
 static int utf8_cols_n(const char *s, size_t n) {
     int cols = 0;
     size_t i = 0;
     while (i < n && s[i]) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '\t') { cols += 2; i++; }
-        else if (c < 0x20u) { i++; }
-        else {
-            size_t cl = utf8_char_len(c);
-            if (i + cl > n) break;
-            cols++;
-            i += cl;
-        }
+        if (s[i] == '\t') { cols += 2; i++; continue; }
+        bool ok = false;
+        size_t cl = utf8_inspect(s + i, n - i, &ok);
+        if (ok) cols++;
+        i += cl;
     }
     return cols;
 }
 
-/* Append up to `max_cols` columns of UTF-8 text (expanding tabs, stripping C0).
-   Returns actual columns written. If truncated and `ellipsis` is true, appends "...". */
+/* Append up to `max_cols` columns of sanitized UTF-8 text (expanding tabs,
+   stripping C0/DEL/C1 controls). Appends "..." if truncated and `ellipsis` is true. */
 static int fb_append_trunc(fbuf_t *b, const char *s, size_t slen, int max_cols, bool ellipsis) {
     if (max_cols <= 0) return 0;
     int total = utf8_cols_n(s, slen);
@@ -114,19 +160,18 @@ static int fb_append_trunc(fbuf_t *b, const char *s, size_t slen, int max_cols, 
     int written = 0;
     size_t i = 0;
     while (i < slen && s[i] && written < limit) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '\t') {
+        if (s[i] == '\t') {
             int sp = (limit - written >= 2) ? 2 : 1;
             fb_repeat(b, " ", sp);
             written += sp;
             i++;
-        } else if (c < 0x20u) {
-            i++;
         } else {
-            size_t cl = utf8_char_len(c);
-            if (i + cl > slen) break;
-            fb_append(b, s + i, cl);
-            written++;
+            bool ok = false;
+            size_t cl = utf8_inspect(s + i, slen - i, &ok);
+            if (ok) {
+                fb_append(b, s + i, cl);
+                written++;
+            }
             i += cl;
         }
     }
@@ -147,7 +192,11 @@ static volatile sig_atomic_t g_terminated = 0;
 static void on_winch(int sig) { (void)sig; g_resized = 1; }
 static void on_term(int sig)  { (void)sig; g_terminated = 1; }
 
+/* Forward decl for note cache cleanup in zd_tui_shutdown(). */
+static void note_cache_clear(void);
+
 void zd_tui_shutdown(void) {
+    note_cache_clear();
     if (!g_tui_active) return;
     g_tui_active = false;
     /* Disable mouse tracking, reset attributes, show cursor, exit alt screen. */
@@ -348,38 +397,52 @@ static void rdoc_push(rdoc_t *d, const char *s) {
     d->lines[d->count++] = copy;
 }
 
-/* Append inline-formatted markdown (`code` in cyan, **bold** in bold) to fbuf. */
+/* Append inline-formatted markdown (`code` in cyan, **bold** in bold) to fbuf.
+   Strictly O(len) even on lines with thousands of unmatched backticks or asterisks,
+   and sanitizes all C0/DEL/C1 control sequences. */
 static void append_inline_md(fbuf_t *b, const char *s, size_t len, const char *base_sgr) {
+    bool no_more_bt = false;
+    bool no_more_bold = false;
     size_t i = 0;
     while (i < len) {
-        if (s[i] == '`') {
+        if (!no_more_bt && s[i] == '`') {
             const char *end = memchr(s + i + 1, '`', len - i - 1);
-            if (end && end > s + i + 1) {
+            if (!end) {
+                no_more_bt = true;
+            } else if (end > s + i + 1) {
                 fb_puts(b, "\033[0;36m");
-                fb_append(b, s + i + 1, (size_t)(end - (s + i + 1)));
+                fb_append_sanitized(b, s + i + 1, (size_t)(end - (s + i + 1)));
                 fb_puts(b, "\033[0m");
                 if (base_sgr && base_sgr[0]) fb_puts(b, base_sgr);
                 i = (size_t)(end - s) + 1u;
                 continue;
             }
         }
-        if (i + 1u < len && s[i] == '*' && s[i + 1u] == '*') {
+        if (!no_more_bold && i + 1u < len && s[i] == '*' && s[i + 1u] == '*') {
             const char *end = NULL;
             for (size_t j = i + 2u; j + 1u < len; j++) {
                 if (s[j] == '*' && s[j + 1u] == '*') { end = s + j; break; }
             }
-            if (end && end > s + i + 2u) {
+            if (!end) {
+                no_more_bold = true;
+            } else if (end > s + i + 2u) {
                 fb_puts(b, "\033[1m");
-                fb_append(b, s + i + 2u, (size_t)(end - (s + i + 2u)));
+                fb_append_sanitized(b, s + i + 2u, (size_t)(end - (s + i + 2u)));
                 fb_puts(b, "\033[0m");
                 if (base_sgr && base_sgr[0]) fb_puts(b, base_sgr);
                 i = (size_t)(end - s) + 2u;
                 continue;
             }
         }
-        if (s[i] == '\t') fb_puts(b, "  ");
-        else if ((unsigned char)s[i] >= 0x20u) fb_append(b, s + i, 1);
-        i++;
+        if (s[i] == '\t') {
+            fb_puts(b, "  ");
+            i++;
+        } else {
+            bool ok = false;
+            size_t cl = utf8_inspect(s + i, len - i, &ok);
+            if (ok) fb_append(b, s + i, cl);
+            i += cl;
+        }
     }
 }
 
@@ -850,7 +913,24 @@ static void render_list_view(zd_app_t *app, fbuf_t *fb) {
     }
 }
 
-/* ---- Note Reader View Renderer ---- */
+/* ---- Note Reader View Renderer (with Cached Rendered Document) ---- */
+
+typedef struct {
+    bool          valid;
+    size_t        note_idx;
+    int           cols;
+    unsigned long reload_gen;
+    rdoc_t        doc;
+} note_cache_t;
+
+static note_cache_t g_note_cache = {0};
+
+static void note_cache_clear(void) {
+    if (g_note_cache.valid) {
+        rdoc_free(&g_note_cache.doc);
+        g_note_cache.valid = false;
+    }
+}
 
 static void render_note_view(zd_app_t *app, fbuf_t *fb) {
     int rows = app->term_rows;
@@ -864,14 +944,26 @@ static void render_note_view(zd_app_t *app, fbuf_t *fb) {
         return;
     }
 
-    const zd_note_t *note = &app->notes.items[app->filtered[app->selected]];
+    size_t note_idx = app->filtered[app->selected];
+    const zd_note_t *note = &app->notes.items[note_idx];
 
-    rdoc_t doc;
-    rdoc_init(&doc);
-    build_markdown_doc(note, cols, &doc);
-    app->note_lines = doc.count;
+    if (!g_note_cache.valid ||
+        g_note_cache.note_idx != note_idx ||
+        g_note_cache.cols != cols ||
+        g_note_cache.reload_gen != app->reload_gen) {
+        note_cache_clear();
+        rdoc_init(&g_note_cache.doc);
+        build_markdown_doc(note, cols, &g_note_cache.doc);
+        g_note_cache.valid = true;
+        g_note_cache.note_idx = note_idx;
+        g_note_cache.cols = cols;
+        g_note_cache.reload_gen = app->reload_gen;
+    }
 
-    size_t max_scroll = (doc.count > (size_t)body_h) ? (doc.count - (size_t)body_h) : 0;
+    const rdoc_t *doc = &g_note_cache.doc;
+    app->note_lines = doc->count;
+
+    size_t max_scroll = (doc->count > (size_t)body_h) ? (doc->count - (size_t)body_h) : 0;
     if (app->note_scroll > max_scroll) app->note_scroll = max_scroll;
 
     /* Row 1: Header with clickable [← Back] and position counter */
@@ -902,20 +994,18 @@ static void render_note_view(zd_app_t *app, fbuf_t *fb) {
     fb_puts(fb, "\033[0m");
 
     /* Rows 3 .. rows-2: Rendered Markdown Body */
-    bool need_sb = doc.count > (size_t)body_h;
+    bool need_sb = doc->count > (size_t)body_h;
     for (int r = 0; r < body_h; r++) {
         fb_printf(fb, "\033[%d;1H\033[2K", r + 3);
         size_t li = app->note_scroll + (size_t)r;
-        if (li < doc.count) {
-            fb_puts(fb, doc.lines[li]);
+        if (li < doc->count) {
+            fb_puts(fb, doc->lines[li]);
         }
         if (need_sb) {
             fb_printf(fb, "\033[%d;%dH", r + 3, cols);
-            draw_scrollbar_cell(fb, r, body_h, doc.count, app->note_scroll);
+            draw_scrollbar_cell(fb, r, body_h, doc->count, app->note_scroll);
         }
     }
-
-    rdoc_free(&doc);
 
     /* Row rows-1: Bottom divider (or delete warning when confirming delete) */
     fb_printf(fb, "\033[%d;1H\033[2K", rows - 1);
@@ -970,6 +1060,12 @@ static void render_note_view(zd_app_t *app, fbuf_t *fb) {
 }
 
 void zd_tui_render(zd_app_t *app) {
+    if (app->term_rows < 5 || app->term_cols < 12) {
+        const char *tiny = "\033[2J\033[H\033[2mTerminal too small\033[0m";
+        write_all_stdout(tiny, strlen(tiny));
+        return;
+    }
+
     fbuf_t fb;
     fb_init(&fb);
 

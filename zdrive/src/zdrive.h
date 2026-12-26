@@ -58,6 +58,7 @@ typedef struct {
     bool   searching;
     char   query[128];
     size_t query_len;
+    char   prev_query[128];
 
     bool   confirm_delete;
     char   delete_input[256];
@@ -69,6 +70,7 @@ typedef struct {
 
     char   status_msg[160];
     int    status_ticks;
+    unsigned long reload_gen;
 
     int    term_rows;
     int    term_cols;
@@ -115,8 +117,10 @@ bool zd_note_create(const zd_config_t *cfg, const char *input,
                     char *out_full_path, size_t out_full_sz,
                     char *out_rel_path, size_t out_rel_sz,
                     char *errbuf, size_t errbuf_sz);
+bool zd_path_within_dir(const char *root_dir, const char *candidate_path);
 void zd_notes_free(zd_notes_t *notes);
 void zd_app_filter(zd_app_t *app);
+void zd_app_filter_reset(zd_app_t *app);
 
 /* ---- TUI Engine (src/tui.c) ---- */
 bool zd_tui_init(zd_app_t *app);

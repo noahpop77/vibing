@@ -50,6 +50,34 @@ static void strip_trailing_slashes(char *path) {
     }
 }
 
+static void canonicalize_dir_inplace(char *path, size_t path_sz) {
+    char *resolved = realpath(path, NULL);
+    if (resolved) {
+        if (strlen(resolved) < path_sz) {
+            strcpy(path, resolved);
+            strip_trailing_slashes(path);
+        }
+        free(resolved);
+    }
+}
+
+bool zd_path_within_dir(const char *root_dir, const char *candidate_path) {
+    char *r_root = realpath(root_dir, NULL);
+    char *r_cand = realpath(candidate_path, NULL);
+    if (!r_root || !r_cand) {
+        free(r_root);
+        free(r_cand);
+        return false;
+    }
+    size_t rlen = strlen(r_root);
+    bool inside = (strcmp(r_cand, r_root) == 0) ||
+                  (strncmp(r_cand, r_root, rlen) == 0 &&
+                   (r_root[rlen - 1u] == '/' || r_cand[rlen] == '/'));
+    free(r_root);
+    free(r_cand);
+    return inside;
+}
+
 /* ---- Config Loader (~/.config/zdrive/config) ---- */
 
 static const char ZD_CONFIG_HELP[] =
@@ -83,6 +111,7 @@ bool zd_config_load(zd_config_t *cfg, const char *override_dir,
             return false;
         }
         strip_trailing_slashes(cfg->note_dir);
+        canonicalize_dir_inplace(cfg->note_dir, sizeof(cfg->note_dir));
         /* Still read optional editor/template/sort from config if it exists. */
     }
 
@@ -171,6 +200,7 @@ bool zd_config_load(zd_config_t *cfg, const char *override_dir,
                  cfg->config_path, ZD_CONFIG_HELP);
         return false;
     }
+    canonicalize_dir_inplace(cfg->note_dir, sizeof(cfg->note_dir));
     return true;
 }
 
@@ -307,13 +337,21 @@ static bool notes_push(zd_notes_t *notes, zd_note_t note) {
     return true;
 }
 
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+} zd_dir_id_t;
+
 static void scan_dir(zd_notes_t *notes, const char *root_dir,
-                     const char *rel_dir, int depth) {
+                     const char *rel_dir, int depth,
+                     zd_dir_id_t *ancestors, int anc_count) {
     if (depth > ZD_MAX_DEPTH) return;
 
     char dir_path[1200];
     if (rel_dir[0]) {
-        snprintf(dir_path, sizeof(dir_path), "%s/%s", root_dir, rel_dir);
+        if (snprintf(dir_path, sizeof(dir_path), "%s/%s", root_dir, rel_dir) >= (int)sizeof(dir_path)) {
+            return;
+        }
     } else {
         snprintf(dir_path, sizeof(dir_path), "%s", root_dir);
     }
@@ -321,10 +359,56 @@ static void scan_dir(zd_notes_t *notes, const char *root_dir,
     DIR *d = opendir(dir_path);
     if (!d) return;
 
+    /* Cycle detection using (dev, ino) of currently open ancestor directories. */
+    struct stat dst;
+    if (fstat(dirfd(d), &dst) != 0) {
+        closedir(d);
+        return;
+    }
+    for (int i = 0; i < anc_count; i++) {
+        if (ancestors[i].dev == dst.st_dev && ancestors[i].ino == dst.st_ino) {
+            closedir(d);
+            return;
+        }
+    }
+    if (anc_count <= ZD_MAX_DEPTH) {
+        ancestors[anc_count].dev = dst.st_dev;
+        ancestors[anc_count].ino = dst.st_ino;
+        anc_count++;
+    }
+
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         const char *name = ent->d_name;
         if (name[0] == '.') continue; /* skip ., .., and hidden files/dirs */
+
+        /* Fast path via d_type avoids 10,000+ redundant stat() syscalls on Linux. */
+        unsigned char dt = ent->d_type;
+        bool is_dir = false;
+        bool is_reg = false;
+
+        if (dt == DT_REG) {
+            if (!has_md_ext(name)) continue;
+            is_reg = true;
+        } else if (dt == DT_DIR) {
+            is_dir = true;
+        } else {
+            /* DT_LNK or DT_UNKNOWN: resolve with stat(). */
+            char probe[1500];
+            if (snprintf(probe, sizeof(probe), "%s/%s", dir_path, name) >= (int)sizeof(probe)) {
+                continue;
+            }
+            struct stat st;
+            if (stat(probe, &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                /* Do not follow directory symlinks that escape note_dir. */
+                if (dt == DT_LNK && !zd_path_within_dir(root_dir, probe)) continue;
+                is_dir = true;
+            } else if (S_ISREG(st.st_mode)) {
+                if (!has_md_ext(name)) continue;
+                is_reg = true;
+            }
+        }
 
         char full[1500], rel[1500];
         if (snprintf(full, sizeof(full), "%s/%s", dir_path, name) >= (int)sizeof(full)) continue;
@@ -334,12 +418,9 @@ static void scan_dir(zd_notes_t *notes, const char *root_dir,
             if (snprintf(rel, sizeof(rel), "%s", name) >= (int)sizeof(rel)) continue;
         }
 
-        struct stat st;
-        if (stat(full, &st) != 0) continue;
-
-        if (S_ISDIR(st.st_mode)) {
-            scan_dir(notes, root_dir, rel, depth + 1);
-        } else if (S_ISREG(st.st_mode) && has_md_ext(name)) {
+        if (is_dir) {
+            scan_dir(notes, root_dir, rel, depth + 1, ancestors, anc_count);
+        } else if (is_reg) {
             char *content = read_file_text(full);
             if (!content) continue;
 
@@ -407,7 +488,8 @@ bool zd_notes_load(zd_notes_t *notes, const zd_config_t *cfg,
         return false;
     }
 
-    scan_dir(notes, cfg->note_dir, "", 0);
+    zd_dir_id_t ancestors[ZD_MAX_DEPTH + 2];
+    scan_dir(notes, cfg->note_dir, "", 0, ancestors, 0);
     if (notes->count > 1) {
         qsort(notes->items, notes->count, sizeof(zd_note_t),
               cfg->sort_mode == SORT_FILENAME ? cmp_by_filename : cmp_by_title);
@@ -415,24 +497,52 @@ bool zd_notes_load(zd_notes_t *notes, const zd_config_t *cfg,
     return true;
 }
 
-/* ---- Live Case-Insensitive Search Filter ---- */
+/* ---- Fast Case-Insensitive Search Filter with Incremental Narrowing ---- */
 
-static bool contains_icase(const char *hay, const char *needle) {
-    if (!needle || !needle[0]) return true;
+static unsigned char g_lower_tbl[256];
+static bool g_lower_init = false;
+
+static void init_lower_tbl(void) {
+    if (g_lower_init) return;
+    for (int i = 0; i < 256; i++) {
+        g_lower_tbl[i] = (unsigned char)((i >= 'A' && i <= 'Z') ? (i + 32) : i);
+    }
+    g_lower_init = true;
+}
+
+static bool contains_icase_prepared(const char *hay, const unsigned char *needle_lc,
+                                    size_t nlen, unsigned char c0_lo, unsigned char c0_hi) {
+    if (nlen == 0) return true;
     if (!hay || !hay[0]) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
+    const unsigned char *p = (const unsigned char *)hay;
+    while (*p) {
+        unsigned char c = *p;
+        if (c == c0_lo || c == c0_hi) {
+            size_t i = 1;
+            while (i < nlen && p[i] && g_lower_tbl[p[i]] == needle_lc[i]) {
+                i++;
+            }
+            if (i == nlen) return true;
         }
-        if (i == nlen) return true;
+        p++;
     }
     return false;
 }
 
+static bool note_matches_query(const zd_note_t *n, const unsigned char *needle_lc,
+                               size_t nlen, unsigned char c0_lo, unsigned char c0_hi) {
+    /* first_cmd is a substring of content, so checking title -> category -> content covers all. */
+    return contains_icase_prepared(n->title, needle_lc, nlen, c0_lo, c0_hi) ||
+           contains_icase_prepared(n->category, needle_lc, nlen, c0_lo, c0_hi) ||
+           contains_icase_prepared(n->content, needle_lc, nlen, c0_lo, c0_hi);
+}
+
+void zd_app_filter_reset(zd_app_t *app) {
+    app->prev_query[0] = '\0';
+}
+
 void zd_app_filter(zd_app_t *app) {
+    init_lower_tbl();
     if (app->notes.count > app->filtered_cap) {
         size_t nc = app->notes.count ? app->notes.count : 16u;
         size_t *p = realloc(app->filtered, nc * sizeof(size_t));
@@ -441,16 +551,44 @@ void zd_app_filter(zd_app_t *app) {
         app->filtered_cap = nc;
     }
 
-    app->filtered_count = 0;
-    for (size_t i = 0; i < app->notes.count; i++) {
-        const zd_note_t *n = &app->notes.items[i];
-        if (!app->query[0] ||
-            contains_icase(n->title, app->query) ||
-            contains_icase(n->category, app->query) ||
-            contains_icase(n->first_cmd, app->query) ||
-            contains_icase(n->content, app->query)) {
-            app->filtered[app->filtered_count++] = i;
+    size_t qlen = strlen(app->query);
+    if (qlen == 0) {
+        for (size_t i = 0; i < app->notes.count; i++) app->filtered[i] = i;
+        app->filtered_count = app->notes.count;
+        app->prev_query[0] = '\0';
+    } else {
+        unsigned char needle_lc[128];
+        if (qlen >= sizeof(needle_lc)) qlen = sizeof(needle_lc) - 1u;
+        for (size_t i = 0; i < qlen; i++) {
+            needle_lc[i] = g_lower_tbl[(unsigned char)app->query[i]];
         }
+        unsigned char c0_lo = needle_lc[0];
+        unsigned char c0_hi = (c0_lo >= 'a' && c0_lo <= 'z') ? (unsigned char)(c0_lo - 32) : c0_lo;
+
+        /* Incremental narrowing: if the new query extends prev_query, scan only current matches! */
+        size_t plen = strlen(app->prev_query);
+        bool narrow = (plen > 0 && qlen > plen &&
+                       strncmp(app->query, app->prev_query, plen) == 0);
+
+        if (narrow) {
+            size_t out = 0;
+            for (size_t i = 0; i < app->filtered_count; i++) {
+                size_t idx = app->filtered[i];
+                if (note_matches_query(&app->notes.items[idx], needle_lc, qlen, c0_lo, c0_hi)) {
+                    app->filtered[out++] = idx;
+                }
+            }
+            app->filtered_count = out;
+        } else {
+            size_t out = 0;
+            for (size_t i = 0; i < app->notes.count; i++) {
+                if (note_matches_query(&app->notes.items[i], needle_lc, qlen, c0_lo, c0_hi)) {
+                    app->filtered[out++] = i;
+                }
+            }
+            app->filtered_count = out;
+        }
+        snprintf(app->prev_query, sizeof(app->prev_query), "%s", app->query);
     }
 
     if (app->filtered_count == 0) {
@@ -610,7 +748,7 @@ bool zd_note_create(const zd_config_t *cfg, const char *raw_input,
         return false;
     }
 
-    /* Create parent category directories if needed. */
+    /* Create parent category directories if needed and verify symlink containment. */
     if (category[0]) {
         char parent_dir[1400];
         if (snprintf(parent_dir, sizeof(parent_dir), "%s/%s", cfg->note_dir, category) >= (int)sizeof(parent_dir) ||
@@ -618,11 +756,19 @@ bool zd_note_create(const zd_config_t *cfg, const char *raw_input,
             snprintf(errbuf, errbuf_sz, "Failed to create directory '%s'", category);
             return false;
         }
+        if (!zd_path_within_dir(cfg->note_dir, parent_dir)) {
+            snprintf(errbuf, errbuf_sz, "Target directory escapes note-location");
+            return false;
+        }
     }
 
-    /* If file already exists, simply open it in the editor without overwriting! */
+    /* If file already exists, verify it doesn't escape via symlink and open it. */
     struct stat st;
     if (stat(out_full_path, &st) == 0) {
+        if (!zd_path_within_dir(cfg->note_dir, out_full_path)) {
+            snprintf(errbuf, errbuf_sz, "Target file escapes note-location");
+            return false;
+        }
         return true;
     }
 
