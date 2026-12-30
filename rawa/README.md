@@ -1,4 +1,4 @@
-# zdrive
+# rawa
 
 A lightweight, dependency-free C11 TUI for browsing modular Markdown notes on useful commands, system configurations, and references.
 
@@ -7,50 +7,56 @@ Designed to blend naturally into your terminal emulator (Ghostty, Alacritty, Kit
 ## Project Structure
 
 ```
-zdrive/
+rawa/
 ├── Makefile
-├── install.sh        # Rebuilds and installs binary + bash completion
+├── install.sh        # Rebuilds and installs binary + shell completion (Linux & macOS)
 ├── README.md
-├── notes/            # Categorized Markdown notes (`zdrive -d notes`)
+├── notes/            # Categorized Markdown notes (`rawa -d notes`)
 └── src/
-    ├── zdrive.h      # Shared types and module interfaces
+    ├── rawa.h        # Shared types and module interfaces
     ├── notes.c       # Config parser, recursive .md loader, search filter
     ├── tui.c         # Zero-dependency ANSI/VT100 TUI, mouse & Markdown renderer
     └── main.c        # Event loop, CLI flags, clipboard integration
 ```
 
-## Build & Install
+## Build & Install (Linux & macOS)
+
+Requires only a C11 compiler (`cc` / `gcc` / `clang` — Xcode Command Line Tools on macOS) and `make`.
 
 ```sh
 make
 # Install to /usr/local/bin:
 sudo make install
-# Or install to ~/.local/bin:
+# Or rebuild + install binary and shell completions (bash on Linux, zsh/bash on macOS):
+./install.sh
+# Or install to ~/.local/bin without sudo:
 make install PREFIX="$HOME/.local"
 ```
 
-Try it immediately with the included notes folder:
+Try it immediately (or pre-filter on launch with a search query):
 
 ```sh
-./zdrive -d notes
+./rawa -d notes
+rawa vim          # open pre-filtered to "vim"
+rawa @tools       # open pre-filtered to the [tools] tag only
 ```
 
-## Configuration (`~/.config/zdrive/config`)
+## Configuration (`~/.config/rawa/config`)
 
-`zdrive` reads `$XDG_CONFIG_HOME/zdrive/config` (falling back to `~/.config/zdrive/config`).
+`rawa` reads `$XDG_CONFIG_HOME/rawa/config` (falling back to `~/.config/rawa/config`).
 
-Create `~/.config/zdrive/config` using `key = value` syntax (`#` lines are comments, `~` expands to `$HOME`):
+Create `~/.config/rawa/config` using `key = value` syntax (`#` lines are comments, `~` expands to `$HOME`):
 
 ```ini
 # Required: path to the directory containing your .md note files
-note-location = ~/notes/zdrive
+note-location = ~/notes/rawa
 
 # Optional: editor for creating ('n') and editing ('e') notes.
 # Falls back to $VISUAL, then $EDITOR, then "vi".
 editor = nvim
 
-# Optional: custom template file for new notes (default: ~/.config/zdrive/template.md)
-# template = ~/.config/zdrive/template.md
+# Optional: custom template file for new notes (default: ~/.config/rawa/template.md)
+# template = ~/.config/rawa/template.md
 
 # Optional: show subfolder names as [category] tags (default: true)
 show-categories = true
@@ -59,9 +65,9 @@ show-categories = true
 sort = title
 ```
 
-## New Note Template (`~/.config/zdrive/template.md`)
+## New Note Template (`~/.config/rawa/template.md`)
 
-When you press **`n`** to create a new note, `zdrive` looks for `~/.config/zdrive/template.md` (or the `template = ...` path in your config). If it doesn't exist, a built-in default template is used.
+When you press **`n`** to create a new note, `rawa` looks for `~/.config/rawa/template.md` (or the `template = ...` path in your config). If it doesn't exist, a built-in default template is used.
 
 You can write any Markdown you want in `template.md`, and optionally use these placeholders:
 
@@ -69,7 +75,7 @@ You can write any Markdown you want in `template.md`, and optionally use these p
 - `{{category}}` — the subfolder/category if you typed one (e.g. `tools`), or empty
 - `{{date}}` — today's date (`YYYY-MM-DD`)
 
-Example `~/.config/zdrive/template.md`:
+Example `~/.config/rawa/template.md`:
 
 ````markdown
 # {{title}}
@@ -105,16 +111,20 @@ Lists all listening TCP and UDP sockets along with the process holding each port
 
 | View | Key / Action | Effect |
 |---|---|---|
-| Both | `q` or `Ctrl+C` | Quit |
+| Both | `h` | Toggle centered help popup showing all controls |
+| Both | `Ctrl+C` | Quit immediately |
 | Both | `r` | Reload notes from disk |
 | Both | `e` | Edit selected/current note in configured editor (`editor` / `$EDITOR` / `vi`) |
-| Both | `R` (`Shift+R`) | Delete selected note (type note title + `Enter` to confirm) |
-| List | `n` | Create a new note from template and open it in your editor |
+| Both | `m` | Move / retag single note (`Tab` / `Shift+Tab` autocompletes tags; prunes empty folders) |
+| Both | `M` (`Shift+M`) | Rename entire tag directory on disk (updates all notes under that tag) |
+| Both | `R` (`Shift+R`) | Delete selected note (type note title + `Enter` to confirm; prunes empty folders) |
+| List | `q` | Quit |
+| List | `n` | Create a new note from template (`Tab` / `Shift+Tab` autocompletes existing tags) |
 | List | `↑`/`↓`, `j`/`k`, Mouse wheel | Move selection |
 | List | `PgUp`/`PgDn`, `Ctrl+U`/`Ctrl+D`, `g`/`G` | Fast jump through large note lists |
 | List | `Enter`, `→`, `l`, or **Click** | Open selected note |
-| List | `/` | Live search/filter by title, category, command, or body |
+| List | `/` | Live search (`@tag` or `#tag` filters strictly by category tag) |
 | Note | `↑`/`↓` | Flip to previous / next note in list order |
 | Note | `j`/`k`, `PgUp`/`PgDn`, Mouse wheel | Scroll inside note |
 | Note | `c` | Copy first code block command to clipboard |
-| Note | `Esc`, `Backspace`, `←`, `h`, or **Click `← Back`** | Return to note list |
+| Note | `q`, `Esc`, `Backspace`, `←`, or **Click `← Back`** | Return to note list |

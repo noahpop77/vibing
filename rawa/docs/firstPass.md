@@ -1,6 +1,6 @@
-# zdrive — First-Pass Optimization & Security Audit
+# rawa — First-Pass Optimization & Security Audit
 
-Summary of performance optimizations, memory-safety hardening, and security fixes applied to `zdrive`, verified against a **10,000-note** synthetic corpus, a **10,000-line** single note, malformed/hostile inputs, and **ASan + UBSan + LeakSanitizer**.
+Summary of performance optimizations, memory-safety hardening, and security fixes applied to `rawa` (originally developed as `zdrive`), verified against a **10,000-note** synthetic corpus, a **10,000-line** single note, malformed/hostile inputs, and **ASan + UBSan + LeakSanitizer**.
 
 ---
 
@@ -181,7 +181,7 @@ Test corpus: **10,000 `.md` notes** (~8 MB total across 50 category folders) and
   int poll_ms = (app.status_ticks > 0) ? 100 : -1;
   zd_event_t ev = zd_tui_poll_event(poll_ms);
   ```
-- **What the change did:** Eliminates periodic timer wakeups when `zdrive` is sitting open in a terminal tab with no active toast notification.
+- **What the change did:** Eliminates periodic timer wakeups when `rawa` is sitting open in a terminal tab with no active toast notification.
 - **Result:** Idle wakeups dropped from **10/sec → 0/sec**.
 
 ---
@@ -263,7 +263,7 @@ Test corpus: **10,000 `.md` notes** (~8 MB total across 50 category folders) and
   // In zd_note_create() and delete: verify target stays within canonical cfg->note_dir
   if (!zd_path_within_dir(cfg->note_dir, parent_dir)) return false;
   ```
-- **What the change did:** Guarantees `zdrive` cannot read, create, edit, or delete files outside `note-location` via symlinks, stops symlink cycles on step 1 without duplicating notes, and ensures filenames starting with `-` are always passed to the editor as absolute `/.../-file.md` paths instead of CLI flags.
+- **What the change did:** Guarantees `rawa` cannot read, create, edit, or delete files outside `note-location` via symlinks, stops symlink cycles on step 1 without duplicating notes, and ensures filenames starting with `-` are always passed to the editor as absolute `/.../-file.md` paths instead of CLI flags.
 - **How tested:** Under ASan/UBSan, placed `loop_up -> ..`, `escaped_cat -> ../outside` (containing `secret.md`), and `-flagfile.md` in a test directory. Verified `secret.md` was never loaded, `nescaped_cat/pwn` and `n../outside_pwn` were blocked, and pressing `e` on `-flagfile.md` passed an absolute `/.../-flagfile.md` path to the editor.
 
 ---
@@ -316,4 +316,4 @@ All tests were executed in an isolated temporary directory (removed afterward) w
 ## Additional Architectural Notes
 
 - **Why `Esc` shows ~25 ms in benchmarks:** `zd_tui_poll_event()` waits up to 25 ms after receiving `0x1b` to distinguish a bare `Esc` press from multi-byte arrow/mouse escape sequences (`\x1b[A`, `\x1b[<...`). This is standard across terminal apps (`vim`, `tmux`) and only applies to bare `Esc`.
-- **Scaling ceiling beyond 10,000 notes:** Because `zdrive` keeps note bodies in RAM to make full-text `/` search instantaneous (~1 ms at 10,000 notes), memory grows linearly with total Markdown size (~1:1 with file bytes on disk). For typical 1–5 KB command/config notes, 10,000 notes uses ~10–50 MiB RAM and starts in ~90 ms. If you ever scaled to gigabytes of prose, switching to lazy body loading (headers-only startup + on-demand body read) would be the next step.
+- **Scaling ceiling beyond 10,000 notes:** Because `rawa` keeps note bodies in RAM to make full-text `/` search instantaneous (~1 ms at 10,000 notes), memory grows linearly with total Markdown size (~1:1 with file bytes on disk). For typical 1–5 KB command/config notes, 10,000 notes uses ~10–50 MiB RAM and starts in ~90 ms. If you ever scaled to gigabytes of prose, switching to lazy body loading (headers-only startup + on-demand body read) would be the next step.

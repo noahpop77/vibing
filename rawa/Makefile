@@ -4,19 +4,19 @@ PREFIX ?= /usr/local
 
 SRCS := src/main.c src/notes.c src/tui.c
 
-all: zdrive
+all: rawa
 
-zdrive: $(SRCS) src/zdrive.h
+rawa: $(SRCS) src/rawa.h
 	$(CC) $(CFLAGS) -Isrc -o $@ $(SRCS) $(LDFLAGS)
 
-install: zdrive
+install: rawa
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 zdrive "$(DESTDIR)$(PREFIX)/bin/zdrive"
+	install -m 755 rawa "$(DESTDIR)$(PREFIX)/bin/rawa"
 
 uninstall:
-	rm -f "$(DESTDIR)$(PREFIX)/bin/zdrive"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/rawa"
 
 clean:
-	rm -f zdrive
+	rm -f rawa
 
 .PHONY: all install uninstall clean
