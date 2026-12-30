@@ -90,3 +90,29 @@ else
         echo "Note: install 'bash-completion' (sudo pacman -S bash-completion) for automatic tab-completion."
     fi
 fi
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rawa"
+CONFIG_FILE="$CONFIG_DIR/config"
+
+if [ ! -f "$CONFIG_FILE" ]; then
+    mkdir -p "$CONFIG_DIR"
+    cat > "$CONFIG_FILE" <<'EOF'
+# Required: directory containing your .md notes
+note-location = ~/Notes
+
+# Optional settings
+editor = nvim
+collapse-groups = false
+sort = title
+show-categories = true
+# template = ~/.config/rawa/template.md
+EOF
+    chmod 644 "$CONFIG_FILE"
+    echo "Created default config at $CONFIG_FILE"
+    if [ ! -d "$HOME/Notes" ]; then
+        mkdir -p "$HOME/Notes"
+        echo "Created notes directory at $HOME/Notes"
+    fi
+else
+    echo "Config already exists at $CONFIG_FILE (leaving untouched)"
+fi
